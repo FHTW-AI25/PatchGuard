@@ -2,11 +2,6 @@
 
 **Document Metadata**
 
-Chorn Philipp
-Rahbar Negar
-Wang Li Wen
-Wirawan Cahya
-
 > * **Author(s):** Cahya Wirawan, Li Wen Wang, Negar Rahbar, Philipp Chorn
 > * **Status:** Proposed / Architecture Specification
 > * **Date Created:** 2026-11-26
