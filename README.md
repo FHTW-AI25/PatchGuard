@@ -35,6 +35,7 @@ SAST scanners such as Semgrep, CodeQL, and Bandit report many false positives be
 ## Documentation
 
 - [Technical Design Document](docs/TDD.md) — architecture, data model, API contracts, security model, and rollout plan.
+- [Changelog](CHANGELOG.md) — release history. The project follows [Semantic Versioning](https://semver.org/).
 
 ## License
 

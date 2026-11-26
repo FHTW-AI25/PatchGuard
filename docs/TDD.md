@@ -4,6 +4,7 @@
 
 > * **Author(s):** Cahya Wirawan, Li Wen Wang, Negar Rahbar, Philipp Chorn
 > * **Status:** Proposed / Architecture Specification
+> * **Version:** 0.2.0 (Semantic Versioning; history in [`CHANGELOG.md`](../CHANGELOG.md))
 > * **Date Created:** 2026-11-26
 > * **Last Updated:** 2026-11-26
 > * **Template Basis:** Adapted from the Google ADK Technical Design Document Reference Architecture
@@ -27,6 +28,7 @@ Modern SAST scanners (Semgrep, CodeQL, Bandit) frequently report 40–70% false 
 * **Hybrid Memory Architecture:** Combine short-term ADK session state and sliding-window log compaction with persistent PostgreSQL 18 + `pgvector` long-term memory for repo-specific patch conventions and false-positive AST fingerprints.
 * **Asynchronous, Scalable Backend:** Decouple HTTP API ingestion (FastAPI) from long-running multi-agent execution using RabbitMQ work queues, SQLAlchemy 2.0 async ORM, Alembic migrations, and time-ordered UUID v7 identifiers.
 * **Full-Stack Observability:** Export OpenTelemetry traces (with W3C `traceparent` propagation across FastAPI, RabbitMQ, ADK, and MCP) to self-hosted LangFuse.
+* **Authenticated Access:** Protect every API and WebSocket endpoint with Google OAuth 2.0 / OpenID Connect sign-in in production and a simple shared-credential login in development, behind one common session mechanism.
 * **Elegant Analyst Workbench:** Deliver a responsive, developer-grade UI built with Vite, React, TypeScript, Tailwind CSS, and `shadcn/ui` featuring live agent graph streaming, side-by-side diff inspection, and benchmark analytics.
 
 ### 1.4 Non-Goals (Out-of-Scope)
@@ -77,7 +79,7 @@ flowchart TB
     API -->|"Publish Job + traceparent"| RMQ_JOBS
     RMQ_JOBS -->|"Consume (prefetch=1)"| WORKER
     WORKER -->|"Publish Live Progress"| RMQ_EVTS
-    RMQ_EVTS -->|"Subscribe run.<id>.*"| API
+    RMQ_EVTS -->|"Subscribe run.<id>.#"| API
 
     WORKER -->|"Stdio / Streamable HTTP"| REPO
     WORKER -->|"Streamable HTTP + _meta.traceparent"| RAG
@@ -124,7 +126,8 @@ flowchart TD
 
     A3 --> ROUTE{"Deterministic Exploitability Router<br/>(0 Tokens)"}
 
-    ROUTE -->|"FALSE_POSITIVE / INCONCLUSIVE"| REC_FP["Persist AST Fingerprint<br/>to Long-Term Memory"] --> DONE_FP(["Exit: FALSE_POSITIVE"])
+    ROUTE -->|"FALSE_POSITIVE"| REC_FP["Persist AST Fingerprint<br/>to Long-Term Memory"] --> DONE_FP(["Exit: FALSE_POSITIVE"])
+    ROUTE -->|"INCONCLUSIVE"| ESC
     ROUTE -->|"EXPLOITABLE"| A4["Agent 4: Patch Engineer<br/>(gpt-6.2-sol or high performance open source LLM + sandbox-mcp + rag-mcp)<br/>Guardrail: before_tool_callback<br/>Output: VerifiedPatchSubmission Schema"]
 
     A4 --> GATE{"Deterministic Patch Verification Gate<br/>(0 Tokens)<br/>PoC Blocked? Tests Green? tests/ Hash Unchanged?"}
@@ -142,15 +145,18 @@ flowchart TD
    * **Agent 2 — Security Knowledge Researcher (`gpt-6-luna or local LLM`):** Bound exclusively to `sec-rag-mcp`. Performs cosine similarity retrieval over indexed OWASP/CWE guidance and previously accepted patches from the same repository.
 3. **Agent 3 — Exploit Verification Agent (`gpt-6.2-sol or high performance open source LLM`):**
    * Consumes the merged discovery context, writes a minimal self-contained Proof-of-Concept (PoC) test script, and invokes `sandbox-mcp:run_poc`.
+   * The PoC is written as a regression test: it **fails (non-zero exit) while the vulnerability is present** and passes (exit 0) once the attack is blocked. The same script is reused unchanged by the patch gate.
    * Emits a schema-constrained `ExploitVerdict`.
 4. **Exploitability Router (Deterministic Python Node):**
    * Routes `FALSE_POSITIVE` findings to the Long-Term Memory recorder (storing the fingerprint for future zero-token skips).
    * Routes `EXPLOITABLE` findings to the bounded patch synthesis loop.
+   * Routes `INCONCLUSIVE` findings (PoC could not be built, sandbox timeout, ambiguous result) to `NEEDS_HUMAN_REVIEW`. An inconclusive finding is never fingerprinted as a false positive, because that would silently suppress a possibly real vulnerability on every later scan.
 5. **Agent 4 — Patch Engineer (`gpt-6.2-sol or high performance open source LLM`):**
    * Synthesizes the smallest idiomatic unified diff consistent with repository conventions retrieved from long-term memory.
    * Calls `sandbox-mcp:apply_patch_and_test`, which verifies that: (a) the diff applies cleanly, (b) the PoC is now blocked, (c) existing unit tests remain green, and (d) the cryptographic hash of `tests/` did not change.
-   * Emits a constrained `VerifiedPatchSubmission`, gated by ADK's `before_tool_callback`.
+   * Emits a constrained `VerifiedPatchSubmission`. ADK's `before_tool_callback` screens each `apply_patch_and_test` call before it reaches the sandbox.
 6. **Patch Verification Gate (Deterministic Python Node):**
+   * Decides on the result object returned by `sandbox-mcp:apply_patch_and_test` (`applied`, `poc_blocked`, `tests_passed`, `test_hash_ok`), **not** on the booleans the model reports in `VerifiedPatchSubmission`. The gate also checks that the submitted `unified_diff` is the one the sandbox tested.
    * Approves and persists the patch + memory embedding when all cryptographic and test checks pass.
    * Loops back to **Patch Engineer** with compacted `stderr` diagnostics if verification fails and `attempt < 3`; otherwise escalates to `NEEDS_HUMAN_REVIEW`.
 
@@ -162,13 +168,26 @@ The single PostgreSQL 18 instance unifies relational workflow telemetry (`verifi
 
 ```mermaid
 erDiagram
+    USERS ||--o{ VERIFICATION_RUNS : "submits (SET NULL)"
+    USERS ||--o{ SECURITY_FINDINGS : "reviews (SET NULL)"
     VERIFICATION_RUNS ||--o{ SECURITY_FINDINGS : "contains (CASCADE)"
     VERIFICATION_RUNS ||--o{ ADK_SESSIONS : "tracks short-term state"
     SECURITY_FINDINGS ||--o{ ACCEPTED_PATCH_MEMORY : "promotes approved patch (SET NULL)"
     SECURITY_FINDINGS ||--o| FALSE_POSITIVE_FINGERPRINTS : "records verified FP (SET NULL)"
 
+    USERS {
+        uuid id PK "default uuidv7()"
+        varchar email UK "UNIQUE NOT NULL (320)"
+        varchar display_name "nullable (256)"
+        varchar auth_provider "google | dev"
+        varchar google_sub UK "UNIQUE, nullable (Google subject ID)"
+        timestamptz created_at "default now()"
+        timestamptz last_login_at "nullable"
+    }
+
     VERIFICATION_RUNS {
         uuid id PK "default uuidv7()"
+        uuid created_by FK "nullable -> users.id"
         varchar repo_url "NOT NULL (512)"
         varchar commit_sha "NOT NULL (64)"
         varchar status "QUEUED | RUNNING | COMPLETED | FAILED | ESCALATED"
@@ -181,6 +200,7 @@ erDiagram
     SECURITY_FINDINGS {
         uuid id PK "default uuidv7()"
         uuid run_id FK "-> verification_runs.id (indexed)"
+        uuid reviewed_by FK "nullable -> users.id (approver / rejecter)"
         varchar rule_id "NOT NULL (128)"
         varchar cwe_id "NOT NULL (32, indexed)"
         varchar file_path "NOT NULL (512)"
@@ -242,11 +262,30 @@ from pgvector.sqlalchemy import Vector
 class Base(DeclarativeBase):
     pass
 
+class User(Base):
+    """Authenticated analyst; created on first successful login (Google or dev)."""
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, server_default=text("uuidv7()")
+    )
+    email: Mapped[str] = mapped_column(String(320), unique=True, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(256))
+    auth_provider: Mapped[str] = mapped_column(String(16), nullable=False)  # google | dev
+    google_sub: Mapped[str | None] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
 class VerificationRun(Base):
     __tablename__ = "verification_runs"
 
     id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), primary_key=True, server_default=text("uuidv7()")
+    )
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), index=True
     )
     repo_url: Mapped[str] = mapped_column(String(512), nullable=False)
     commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -270,6 +309,9 @@ class SecurityFinding(Base):
     )
     run_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("verification_runs.id", ondelete="CASCADE"), index=True
+    )
+    reviewed_by: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL")
     )
     rule_id: Mapped[str] = mapped_column(String(128), nullable=False)
     cwe_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
@@ -385,6 +427,26 @@ Critical tool and agent outputs are strictly constrained via JSON Schema 2020-12
 }
 ```
 
+```json
+{
+  "title": "ExploitVerdict",
+  "type": "object",
+  "required": ["finding_id", "verdict", "poc_script", "rationale"],
+  "properties": {
+    "finding_id": { "type": "string", "format": "uuid" },
+    "verdict": {
+      "type": "string",
+      "enum": ["EXPLOITABLE", "FALSE_POSITIVE", "INCONCLUSIVE"]
+    },
+    "poc_script": { "type": "string" },
+    "rationale": { "type": "string" }
+  },
+  "additionalProperties": false
+}
+```
+
+`INCONCLUSIVE` exists only in `ExploitVerdict`; the router stores it as `security_findings.verdict = NEEDS_HUMAN_REVIEW`.
+
 ### 2.4 API, RabbitMQ & Frontend Workbench Contracts
 
 #### End-to-End Request, Messaging & Tracing Sequence
@@ -433,6 +495,15 @@ sequenceDiagram
 | `POST /api/v1/findings/{id}/approve` | Analyst approval of patch or FP | Writes approved patch/FP into PostgreSQL 18 Long-Term Memory. |
 | `GET /api/v1/benchmarks/summary` | Ablation & KPI telemetry | Returns Verified Fix Rate, FP Filter F1, avg iterations, and latency. |
 | `WS /ws/runs/{run_id}` | Live agent execution stream | Pushes node transitions, tool calls, sandbox logs, and diff previews. |
+| `GET /api/v1/auth/config` | Public: active auth mode | Returns `{ "mode": "google" \| "dev" }` so the UI renders the right login form. |
+| `GET /api/v1/auth/login` | Production: start Google sign-in | `302` redirect to Google's authorization endpoint. |
+| `GET /api/v1/auth/callback` | Production: OAuth redirect target | Exchanges the code, validates the ID token, sets the session cookie. |
+| `POST /api/v1/auth/login` | Development: simple login | Accepts `{ username, password }`, sets the session cookie. Returns `404` in `google` mode. |
+| `POST /api/v1/auth/logout` | End session | Clears the session cookie. |
+| `GET /api/v1/auth/me` | Current user | Returns `{ id, email, display_name }` or `401`. |
+| `GET /api/v1/version` | Public: build version | Returns the SemVer version and git commit of the running build (§5.4). |
+
+All endpoints except `auth/config`, `auth/login`, `auth/callback`, and `version` require a valid session and return `401 Unauthorized` without one; the WebSocket handshake is rejected the same way (see §3.5).
 
 #### Detailed API Request & Response Payloads
 
@@ -543,12 +614,13 @@ sequenceDiagram
 ```json
 {
   "decision": "APPROVE_PATCH",
-  "reviewer": "cahya.wirawan",
   "commit_to_memory": true,
   "library_stack": "fastapi+sqlalchemy2",
   "notes": "Clean bound-parameter fix; keep as convention for future CWE-89 alerts."
 }
 ```
+
+The reviewer is never supplied by the client: it is taken from the authenticated session and stored in `security_findings.reviewed_by`.
 
 **Response (`200 OK`):**
 
@@ -556,6 +628,7 @@ sequenceDiagram
 {
   "finding_id": "019ac2f4-7b31-7a80-b122-9f4e10c7a554",
   "approval_status": "APPROVED",
+  "reviewed_by": "analyst@example.com",
   "memory_record_id": "019ac2f8-10b4-7d22-8f11-c4a9b103e771",
   "memory_table": "accepted_patch_memory",
   "embedding_dimensions": 768
@@ -564,7 +637,7 @@ sequenceDiagram
 
 ##### 4. `GET /api/v1/benchmarks/summary` — Ablation & Evaluation Telemetry
 
-**Response (`200 OK`):**
+**Response (`200 OK`)** — the numbers below are illustrative placeholders showing the payload shape, not measured results:
 
 ```json
 {
@@ -650,7 +723,7 @@ Each frame pushed to the frontend follows a discriminated union envelope:
 
 * **Live Telemetry Bus (`appsec.events` Topic Exchange):**
   * ADK Workers publish lightweight events to routing key `run.<run_id>.<stage>` (`agent.started`, `tool.called`, `sandbox.output`, `patch.verified`).
-  * FastAPI subscribes to `run.<run_id>.*` and forwards frames over WebSockets to connected browsers.
+  * FastAPI subscribes to `run.<run_id>.#` and forwards frames over WebSockets to connected browsers. The binding uses `#` rather than `*` because stage names such as `agent.started` contain a dot, and `*` matches exactly one word.
 
 #### Frontend Architecture & UI/UX Design (Vite + Tailwind CSS + `shadcn/ui`)
 
@@ -672,7 +745,7 @@ The frontend is engineered as a calm, high-contrast security engineering workben
 
 * **Bounded Patch Retries:** Compiler errors, failed unit tests, or unblocked PoCs do not crash the job; the deterministic verification gate feeds truncated `stderr` back into **Patch Engineer** up to `max_attempts = 3`, after which the finding cleanly transitions to `NEEDS_HUMAN_REVIEW`.
 * **Sandbox Timeouts & OOM:** `sandbox-mcp` enforces a hard 30-second wall-clock kill and returns a structured `{ "status": "TIMEOUT", "stderr_tail": "..." }` observation so agents can fix infinite loops in PoCs or patches rather than hanging workers.
-* **Broker Resilience:** RabbitMQ uses durable quorum queues, persistent delivery mode (`delivery_mode=2`), and dead-letter queues (`verification.dlq`) for unparseable SARIF payloads.
+* **Broker Resilience:** RabbitMQ uses durable quorum queues, persistent delivery mode (`delivery_mode=2`), and dead-letter queues (`verification.dlq`) for poison messages (malformed job bodies or jobs that repeatedly crash a worker). Unparseable SARIF never reaches the broker: the API rejects it with `422` before a run is created.
 
 ### 3.2 Hybrid Memory & Context Optimization
 
@@ -684,7 +757,7 @@ The frontend is engineered as a calm, high-contrast security engineering workben
 Because untrusted source repositories are adversarial by nature, defense-in-depth is enforced at four boundaries:
 
 * **Indirect Prompt-Injection Isolation:** An ADK `after_tool_callback` wraps all source snippets and sandbox outputs in `<untrusted_code>` / `<sandbox_output>` delimiters and strips control directives before re-entering model context.
-* **Deterministic Policy Guardrails:** ADK's `before_tool_callback` inspects every `VerifiedPatchSubmission` and rejects modifications to protected paths (`tests/`, `.github/`, `Dockerfile`, lockfiles) or submissions where `poc_blocked_after_patch` or `unit_tests_passed` is `false`.
+* **Deterministic Policy Guardrails:** ADK's `before_tool_callback` inspects the diff in every `apply_patch_and_test` call and rejects modifications to protected paths (`tests/`, `.github/`, `Dockerfile`, lockfiles) before anything runs. The Patch Verification Gate then rejects any submission whose sandbox result reports the PoC still succeeding or unit tests failing; the model's self-reported `poc_blocked_after_patch` / `unit_tests_passed` fields are informational and never trusted.
 * **Immutable Test Suite Verification:** `sandbox-mcp` computes a SHA-256 Merkle hash over the repository's test directory before applying any patch and verifies hash equality afterward, neutralizing reward-hacking attempts where an agent deletes failing tests.
 * **Hardened Execution Isolation:** Target containers run rootless with `--network=none`, `--read-only` root filesystem (writable `/tmp` tmpfs only), `--cap-drop=ALL`, strict CPU/memory/PID quotas, and zero mounted host secrets or API keys.
 
@@ -692,6 +765,60 @@ Because untrusted source repositories are adversarial by nature, defense-in-dept
 
 * **Automatic ADK Instrumentation:** Workers initialize `GoogleADKInstrumentor().instrument()` (`openinference-instrumentation-google-adk`) exporting OTLP spans directly to self-hosted **LangFuse**.
 * **End-to-End Distributed Trace Propagation:** FastAPI extracts/starts a W3C `traceparent` span on `POST /api/v1/runs`, injects it into RabbitMQ AMQP message headers, restores it in the ADK Worker, and propagates it inside MCP JSON-RPC `_meta` fields (`traceparent`, `tracestate`). Each run yields one unbroken waterfall trace spanning HTTP ingestion, queue wait time, LLM reasoning tokens, `pgvector` retrieval latency, and container execution duration.
+
+### 3.5 Authentication & Access Control
+
+The FastAPI gateway is the only authenticated surface; the worker, MCP servers, PostgreSQL, and RabbitMQ stay on internal networks and are never reachable from a browser. The login method is selected by `AUTH_MODE`, but both modes end in the **same session cookie**, so every route, the WebSocket handshake, and the frontend behave identically after login.
+
+| | Production (`AUTH_MODE=google`) | Development (`AUTH_MODE=dev`) |
+| :--- | :--- | :--- |
+| **Login** | Google OAuth 2.0 / OpenID Connect, Authorization Code flow with PKCE, run server-side by the API (Authlib) | Username + password form checked against `DEV_AUTH_USERNAME` / `DEV_AUTH_PASSWORD` |
+| **Identity source** | Verified Google ID token (`sub`, `email`, `name`) | The configured dev user |
+| **Who may sign in** | `email_verified` must be true **and** the account must match `AUTH_ALLOWED_DOMAINS` (Google `hd` claim) or `AUTH_ALLOWED_EMAILS` | Anyone holding the shared credential |
+| **Transport** | HTTPS only; cookie flagged `Secure` | Plain HTTP on `localhost` allowed |
+
+**Production flow (Google OAuth):**
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Analyst as Analyst (Browser)
+    participant API as FastAPI Gateway
+    participant G as Google Identity
+    participant PG as PostgreSQL 18
+
+    Analyst->>API: GET /api/v1/auth/login
+    API-->>Analyst: 302 to Google (client_id, scope=openid email profile, state, nonce, PKCE challenge)
+    Analyst->>G: Sign in & consent
+    G-->>Analyst: 302 to /api/v1/auth/callback?code&state
+    Analyst->>API: GET /api/v1/auth/callback?code&state
+    API->>G: Exchange code + PKCE verifier + client_secret
+    G-->>API: ID token
+    API->>API: Verify signature (Google JWKS), iss, aud, exp, nonce, email_verified, allowlist
+    API->>PG: Upsert users row (google_sub, email), set last_login_at
+    API-->>Analyst: 302 to UI + Set-Cookie pg_session (HttpOnly, Secure, SameSite=Lax)
+```
+
+* **Session:** a signed, HttpOnly cookie (`pg_session`) carrying the user ID and an 8-hour expiry, signed with `SESSION_SECRET`. No Google access or refresh token is stored; PatchGuard only needs identity, not Google API access. Tokens are never placed in `localStorage` or in URLs.
+* **Rejections:** a failed allowlist check returns `403` and creates no `users` row. `state` and `nonce` mismatches abort the login.
+* **CSRF:** `SameSite=Lax` plus an `Origin` check on every state-changing request (`POST`) against `APP_BASE_URL`.
+* **WebSocket:** the browser sends the cookie on the `WS /ws/runs/{run_id}` handshake; the API validates the session and the `Origin` header before accepting, and closes with code `4401` otherwise.
+* **Audit:** `verification_runs.created_by` and `security_findings.reviewed_by` are filled from the session, never from request bodies.
+* **Dev-mode safeguard:** the API refuses to start when `AUTH_MODE=dev` and `APP_ENV=production`, and when `SESSION_SECRET` or the Google client credentials are missing in `google` mode. Dev mode is for local Docker Compose only.
+* **Authorization:** all signed-in users have the same analyst rights in this version. Role separation (for example read-only viewers) and enterprise SAML/SCIM remain out of scope (§1.4).
+* **Other dashboards:** LangFuse keeps its own login; the RabbitMQ management UI is bound to loopback and is a development aid only.
+
+**Configuration (`.env`):**
+
+| Variable | Used in | Purpose |
+| :--- | :--- | :--- |
+| `APP_ENV` | both | `development` or `production` |
+| `AUTH_MODE` | both | `dev` or `google` |
+| `SESSION_SECRET` | both | Key that signs the session cookie (32+ random bytes) |
+| `APP_BASE_URL` | both | Public origin of the workbench; used for redirects and the `Origin` check |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | `google` | OAuth client from Google Cloud Console; authorized redirect URI is `${APP_BASE_URL}/api/v1/auth/callback` |
+| `AUTH_ALLOWED_DOMAINS`, `AUTH_ALLOWED_EMAILS` | `google` | Comma-separated allowlists; at least one must be set |
+| `DEV_AUTH_USERNAME`, `DEV_AUTH_PASSWORD` | `dev` | Shared development credential |
 
 ---
 
@@ -703,6 +830,7 @@ Because untrusted source repositories are adversarial by nature, defense-in-dept
 | **Async Job Execution** | FastAPI `BackgroundTasks` vs. Celery/Redis vs. **RabbitMQ (`aio-pika` / `FastStream`)** | `BackgroundTasks` loses jobs on restart and blocks API pods; RabbitMQ provides durable quorum queues, DLQs, and topic pub/sub for WebSockets in one broker. | **RabbitMQ** |
 | **Memory Storage** | Separate Postgres + Qdrant/Pinecone vs. **PostgreSQL 18 + `pgvector`** | Dual databases complicate transactional consistency and backups; PostgreSQL 18 delivers native `uuidv7()`, HNSW vector indexing, JSONB, and ADK session state in one engine. | **PostgreSQL 18 + `pgvector`** |
 | **Sandbox Execution** | Python `exec()` / subprocess vs. **Rootless Docker/Podman via `sandbox-mcp`** | Subprocess execution exposes host filesystem, secrets, and network to malicious PoCs; `sandbox-mcp` guarantees kernel-level namespace and network isolation. | **Isolated `sandbox-mcp` Containers** |
+| **Authentication** | Browser-held Google token sent as `Bearer` vs. `oauth2-proxy` sidecar vs. **server-side OAuth code flow + session cookie** | Browser-held tokens are exposed to XSS and cannot be attached to a WebSocket handshake; a proxy sidecar adds a service and gives development no simple fallback. A server-side flow keeps tokens off the client and lets dev mode reuse the same cookie. | **Server-Side Code Flow + Session Cookie** |
 
 ---
 
@@ -756,7 +884,7 @@ COPY --from=builder /app/dist /usr/share/nginx/html
 EXPOSE 80
 ```
 
-#### Production-Ready `docker-compose.yml`
+#### Reference `docker-compose.yml`
 
 ```yaml
 services:
@@ -768,6 +896,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-patchguard}
     volumes:
       - pg_data:/var/lib/postgresql
+      # Init script creates the separate `langfuse` database used by langfuse-web/worker
+      - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-patchguard}"]
       interval: 5s
@@ -781,13 +911,15 @@ services:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-patchguard}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-changeme}
     ports:
-      - "15672:15672" # Management UI (dev only)
+      - "127.0.0.1:15672:15672" # Management UI (dev only, loopback)
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
       timeout: 5s
       retries: 10
-    networks: [internal]
+    # Docker does not publish ports for containers attached only to `internal: true`
+    # networks, so `edge` is required for the management UI. Drop both in production.
+    networks: [internal, edge]
 
   migrations:
     build: ./backend
@@ -817,7 +949,9 @@ services:
       rabbitmq: { condition: service_healthy }
       sandbox-mcp: { condition: service_started }
       sec-rag-mcp: { condition: service_started }
-    networks: [internal]
+    # `internal` has no route out; `egress` lets the worker reach the LLM provider
+    # API and clone the target repository.
+    networks: [internal, egress]
 
   sec-rag-mcp:
     build: ./mcp-servers/sec-rag
@@ -840,6 +974,8 @@ services:
   docker-dind:
     image: docker:27-dind-rootless
     privileged: true
+    # No outbound route by design: sandbox runtime images must be pre-loaded into
+    # this daemon (e.g. `docker load` from a mounted tarball), never pulled at run time.
     networks: [sandbox_ctrl]
 
   frontend:
@@ -850,39 +986,75 @@ services:
       - api
     networks: [edge]
 
-  # Self-hosted LangFuse v3 observability stack (simplified reference)
+  # Self-hosted LangFuse v3 observability stack (simplified reference).
+  # v3 needs all of: web, worker, ClickHouse, Redis, and S3-compatible blob storage.
+  # Verify variable names against the official LangFuse docker-compose before use.
   langfuse-web:
     image: langfuse/langfuse:3
     ports:
       - "3001:3000"
-    environment:
+    environment: &langfuse-env
       DATABASE_URL: postgresql://${POSTGRES_USER:-patchguard}:${POSTGRES_PASSWORD:-changeme}@postgres:5432/langfuse
+      NEXTAUTH_URL: http://localhost:3001
       NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
       SALT: ${LANGFUSE_SALT}
       ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
       CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-changeme}
+      CLICKHOUSE_CLUSTER_ENABLED: "false"
       REDIS_HOST: langfuse-redis
-    depends_on:
+      REDIS_AUTH: ${LANGFUSE_REDIS_PASSWORD:-changeme}
+      LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+      LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+      LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
+      LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-changeme}
+    depends_on: &langfuse-deps
       postgres: { condition: service_healthy }
       clickhouse: { condition: service_started }
       langfuse-redis: { condition: service_started }
+      minio: { condition: service_started }
     networks: [internal, edge]
+
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    environment: *langfuse-env
+    depends_on: *langfuse-deps
+    networks: [internal]
 
   clickhouse:
     image: clickhouse/clickhouse-server:24.8-alpine
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-changeme}
     volumes: [ch_data:/var/lib/clickhouse]
     networks: [internal]
 
   langfuse-redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${LANGFUSE_REDIS_PASSWORD:-changeme}"]
+    networks: [internal]
+
+  minio:
+    image: minio/minio
+    entrypoint: ["sh", "-c", "mkdir -p /data/langfuse && minio server /data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-changeme}
+    volumes: [minio_data:/data]
     networks: [internal]
 
 volumes:
   pg_data:
   ch_data:
+  minio_data:
 
 networks:
   edge:
+  egress:
   internal:
     internal: true
   sandbox_ctrl:
@@ -892,6 +1064,7 @@ networks:
 ### 5.2 Testing & Benchmarking Strategy
 
 * **Unit & Contract Tests (`pytest` + `pytest-asyncio`):** Validate Alembic migrations against ephemeral PostgreSQL 18 containers, verify Pydantic constrained-decoding rejection on malformed diffs, and test `before_tool_callback` blocks against protected test paths and prompt-injection payloads.
+* **Authentication Tests:** Verify that protected routes and the WebSocket handshake return `401` / `4401` without a session, that ID tokens with a wrong `aud`, expired `exp`, mismatched `nonce`, unverified email, or non-allowlisted domain are rejected, and that the API refuses to boot with `AUTH_MODE=dev` under `APP_ENV=production`.
 * **End-to-End Pipeline Evaluation (`adk eval`):** Run a curated benchmark suite of 50 labeled SAST findings drawn from intentionally vulnerable repositories (**OWASP WebGoat**, **OWASP Juice Shop**, and seeded Python/FastAPI CVEs mixed with 20 realistic false-positive traps).
 * **Controlled Ablation Matrix (Logged in LangFuse):**
 
@@ -903,7 +1076,24 @@ networks:
 
 ### 5.3 Phased Rollout Plan
 
-1. **Phase 1 — Foundation & Persistence (Week 1):** Bootstrap PostgreSQL 18 (`uuidv7()`, `pgvector`), SQLAlchemy 2.0 models, Alembic migrations, FastAPI skeleton, and RabbitMQ work/event queues in Docker Compose.
+1. **Phase 1 — Foundation & Persistence (Week 1):** Bootstrap PostgreSQL 18 (`uuidv7()`, `pgvector`), SQLAlchemy 2.0 models, Alembic migrations, FastAPI skeleton with the session layer and development login (`AUTH_MODE=dev`), and RabbitMQ work/event queues in Docker Compose.
 2. **Phase 2 — MCP Servers & ADK Core (Week 2):** Implement `repo-mcp`, `sec-rag-mcp`, and hardened `sandbox-mcp` (`docker-dind-rootless`); wire the 4-agent Google ADK 2.x graph, constrained schemas, and LangFuse OpenTelemetry instrumentation.
-3. **Phase 3 — Workbench UI & Real-Time Streaming (Week 3):** Build the Vite + Tailwind CSS + `shadcn/ui` frontend with WebSocket live DAG streaming, side-by-side diff approval, and Long-Term Memory feedback loop.
+3. **Phase 3 — Workbench UI & Real-Time Streaming (Week 3):** Build the Vite + Tailwind CSS + `shadcn/ui` frontend with WebSocket live DAG streaming, side-by-side diff approval, and Long-Term Memory feedback loop; add the login screen and Google OAuth sign-in (`AUTH_MODE=google`).
 4. **Phase 4 — Evaluation, Red-Teaming & Benchmark Report (Week 4):** Execute the 50-case OWASP/CVE benchmark suite, run prompt-injection red-team tests, export LangFuse ablation tables, and finalize presentation demos.
+
+### 5.4 Versioning & Changelog
+
+**Semantic Versioning.** PatchGuard follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) with one product version for the whole repository (backend, MCP servers, frontend, and this document are released together).
+
+* **Source of truth:** `version` in `backend/pyproject.toml`, mirrored in `frontend/package.json`. A release is an annotated git tag `vMAJOR.MINOR.PATCH`; Docker images are tagged with the same version, and `GET /api/v1/version` reports it at run time.
+* **MAJOR** — a backward-incompatible change to a public contract: REST or WebSocket payloads, the AMQP job/event message format, MCP tool signatures, the `ExploitVerdict` / `VerifiedPatchSubmission` schemas, or a database migration that cannot be applied in place.
+* **MINOR** — backward-compatible functionality: new endpoints, optional fields, agents, MCP tools, or additive migrations.
+* **PATCH** — backward-compatible bug fixes and documentation corrections.
+* **Pre-1.0:** while the version is `0.y.z` the contracts are not yet stable and a MINOR bump may contain breaking changes. `1.0.0` is cut when the Phase 4 benchmark report is accepted.
+* **API path:** the `/api/v1` prefix changes only on a MAJOR release that breaks the REST contract.
+
+**Changelog.** [`CHANGELOG.md`](../CHANGELOG.md) at the repository root follows the [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) format.
+
+* Every pull request that changes behaviour, a contract, or this document adds a line under `## [Unreleased]`, grouped as `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
+* On release, `[Unreleased]` is renamed to the new version with its ISO date, the version files are bumped in the same commit, and the commit is tagged.
+* Entries are written for readers of the project, not copied from commit messages.
